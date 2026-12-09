@@ -97,6 +97,7 @@ export function buildAiPopulateSystemPrompt(tagGroups: TGV[], categoriaLabel: st
 const router = Router();
 
 const BATCH_SIZE = 4;
+const AI_CONCURRENCY = 6;   // lotes em simultâneo no OpenAI
 const MAX_TEXT   = 2500;
 
 function sanitize(s: string | null | undefined): string {
@@ -154,12 +155,29 @@ async function runAiBulk(
   }
 
   let populated = 0, failed = 0, globalIdx = 0;
+  let fatalErr: any = null;
   send({ type: "start", total: pending.length });
 
-  for (let i = 0; i < pending.length; i += BATCH_SIZE) {
-    if (isClosedFn()) break;
+  const batches: (typeof pending)[] = [];
+  for (let i = 0; i < pending.length; i += BATCH_SIZE) batches.push(pending.slice(i, i + BATCH_SIZE));
 
-    const batch = pending.slice(i, i + BATCH_SIZE);
+  // Vários lotes em paralelo: o tempo é quase todo à espera do OpenAI.
+  let nextBatch = 0;
+  const worker = async () => {
+    while (!isClosedFn() && !fatalErr && nextBatch < batches.length) {
+      const batch = batches[nextBatch++];
+      try {
+        await processBatch(batch);
+      } catch (e: any) {
+        const status = Number(e?.status);
+        if (status === 401 || status === 403 || status === 404) { fatalErr = e; break; }   // chave/modelo inválidos: parar tudo
+        send({ type: "log", level: "error", ref: batch.map(b => b.sku).join("+"), msg: `[IA-ERRO] ${e?.message ?? e}` });
+        failed += batch.length;
+      }
+    }
+  };
+
+  const processBatch = async (batch: typeof pending): Promise<void> => {
     type ProductDetails = { sku: string; name: string | null; brand: string | null; color: string | null;
       description: string | null; short_description: string | null };
     const { rows } = await sql<ProductDetails>`SELECT p.sku, p.name, p.brand, p.color, p.description,
@@ -182,7 +200,7 @@ async function runAiBulk(
       batchReady.push({ prod, row });
     }
 
-    if (!batchReady.length) continue;
+    if (!batchReady.length) return;
 
     const userPayload = batchReady.map(({ prod, row }) => {
       const entry: Record<string, any> = { ref: prod.sku, design: sanitize(row.name) };
@@ -217,17 +235,18 @@ async function runAiBulk(
         break;
       } catch (e: any) {
         lastErr = e;
-        if (e?.status === 429) {
+        if (e?.status === 429 || Number(e?.status) >= 500) {
           const wait = (attempt + 1) * 15000;
           send({ type: "retry", ref: batchReady.map(b => b.prod.sku).join("+"), attempt: attempt + 1, waitMs: wait });
           await new Promise(r => setTimeout(r, wait));
-        } else throw e;
+        } else if ([401, 403, 404].includes(Number(e?.status))) throw e;
+        else break;
       }
     }
     if (lastErr) {
       send({ type: "log", level: "error", ref: batchReady.map(b => b.prod.sku).join("+"), msg: `[IA-ERRO] ${lastErr?.message ?? lastErr}` });
       failed += batchReady.length;
-      continue;
+      return;
     }
 
     const rawPreview = rawContent.substring(0, 600);
@@ -240,7 +259,7 @@ async function runAiBulk(
     if (!jsonMatch) {
       send({ type: "log", level: "error", ref: batchReady.map(b => b.prod.sku).join("+"), msg: "[IA-PARSE] sem JSON válido" });
       failed += batchReady.length;
-      continue;
+      return;
     }
 
     let parsed: { products: { ref: string; tags: { tag_group_id: number; value: string }[] }[] };
@@ -250,7 +269,7 @@ async function runAiBulk(
     } catch {
       send({ type: "log", level: "error", ref: batchReady.map(b => b.prod.sku).join("+"), msg: "[IA-PARSE] JSON inválido" });
       failed += batchReady.length;
-      continue;
+      return;
     }
 
     for (const { prod } of batchReady) {
@@ -280,9 +299,10 @@ async function runAiBulk(
       }
     }
 
-    if (i + BATCH_SIZE < pending.length && !isClosedFn())
-      await new Promise(r => setTimeout(r, 150));
-  }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(AI_CONCURRENCY, batches.length) }, worker));
+  if (fatalErr) throw fatalErr;
 
   return { populated, failed, total: pending.length };
 }
